@@ -25,6 +25,10 @@ Pipeline
 6. **Pitch per onset.** The confidence-weighted median of the voiced f0
    frames 20-150 ms after the onset, never reaching into the next note.
    Onsets with no voiced frame there are not melody notes and are dropped.
+   When an accompaniment note sits an octave (or a twelfth) below the melody,
+   the mixture is periodic at the *lower* note and pYIN reports it; such
+   subharmonic errors are caught by checking which partials were actually
+   attacked at the onset, and corrected.
 7. **Re-articulation check.** An onset with the same pitch as the note
    already sounding is kept only if that note's own harmonics carry the
    onset's spectral flux (a real re-attack), not a drum hit or chord change
@@ -88,21 +92,33 @@ MIN_ONSET_GAP = 0.060
 PITCH_WINDOW = (0.020, 0.150)
 #: The pitch window ends at least this long before the next onset (seconds).
 PITCH_GUARD = 0.010
-#: RMS gating: drop onsets more than this many dB below the song's typical level...
+#: RMS gating: the song's typical level is the median RMS of the frames within
+#: RMS_ACTIVE_RANGE_DB of the loudest frame (silence, noise floors and long
+#: fade-outs do not drag it down). Onsets more than RMS_GATE_DB below it...
+RMS_ACTIVE_RANGE_DB = 40.0
 RMS_GATE_DB = 26.0
-#: ...or below this absolute level (dBFS), whichever is higher.
+#: ...or below this absolute level (dBFS) are dropped.
 RMS_FLOOR_DBFS = -60.0
 #: Window after an onset over which its local RMS level is measured (seconds).
 RMS_WINDOW = 0.100
 #: Window before an onset in which the pitch already sounding is measured (seconds).
 PREVIOUS_PITCH_WINDOW = (-0.100, -0.030)
-#: An onset within this many semitones of the sounding pitch is a re-articulation...
+#: An onset within this many semitones of the sounding pitch -- or of an
+#: octave, a twelfth or two octaves away from it, which is how a pitch tracker
+#: mis-hears the same note -- may be a re-articulation...
 SAME_PITCH_SEMITONES = 0.5
+RELATED_INTERVALS = (0.0, 12.0, 19.02, 24.0)
+#: The previous note counts as possibly still sounding for this long (seconds).
+HELD_NOTE_MAX = 1.5
 #: ...kept only if the note's harmonics get this many times their fair share of
 #: the spectral flux around the onset (see harmonic_flux_ratio).
 REATTACK_RATIO = 1.4
-#: Half-width of the window over which that flux is summed (seconds).
+#: Half-width of the window over which onset flux is summed (seconds).
 REATTACK_WINDOW = 0.030
+#: A pitch f is replaced by k*f (k = 2, 3) when the partials of f that are not
+#: partials of k*f received less than this fraction of the attack flux (per bin)
+#: that the partials of k*f received.
+SUBHARMONIC_RATIO = 0.35
 #: Same-pitch notes closer than this are one note detected twice (seconds).
 SAME_PITCH_MIN_GAP = 0.100
 #: Plausible tempi (BPM), and the fewest beats that make a beat grid.
@@ -499,10 +515,11 @@ def rms_gate(onset_times, y, sr, hop_length=HOP):
     """Flag onsets that carry real energy (the RMS gating ``chroma.py`` planned).
 
     An onset's local level is the highest frame RMS within ``RMS_WINDOW``
-    after it; the song's typical level is the median RMS of its non-silent
-    frames. Onsets more than ``RMS_GATE_DB`` below the typical level, or
-    below ``RMS_FLOOR_DBFS``, are spurious: noise in quiet gaps, reverb
-    tails, clicks in near-silence.
+    after it. The song's typical level is the median RMS of the frames within
+    ``RMS_ACTIVE_RANGE_DB`` of the loudest one, i.e. of the frames where the
+    music is actually playing. Onsets more than ``RMS_GATE_DB`` below the
+    typical level, or below ``RMS_FLOOR_DBFS``, are spurious: noise in quiet
+    gaps, reverb tails and echoes, clicks in near-silence.
 
     Parameters
     ----------
@@ -526,9 +543,10 @@ def rms_gate(onset_times, y, sr, hop_length=HOP):
         return np.zeros(0, dtype=bool)
     rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=hop_length)[0]
     floor = 10.0 ** (RMS_FLOOR_DBFS / 20.0)
-    active = rms[rms > floor]
-    if active.size == 0:
+    loudest = float(rms.max()) if rms.size else 0.0
+    if not loudest > floor:
         return np.zeros(onset_times.size, dtype=bool)
+    active = rms[rms >= loudest * 10.0 ** (-RMS_ACTIVE_RANGE_DB / 20.0)]
     threshold = max(float(np.median(active)) * 10.0 ** (-RMS_GATE_DB / 20.0), floor)
     span = max(1, int(round(RMS_WINDOW * sr / hop_length)))
     starts = np.clip(np.round(onset_times * sr / hop_length).astype(int), 0, len(rms) - 1)
@@ -650,6 +668,99 @@ def spectral_flux(y, sr, hop_length=HOP):
     return freqs, times, flux
 
 
+def harmonic_bins(freqs, f0_hz, harmonics):
+    """Select the spectrogram bins near the given harmonics of a pitch.
+
+    Parameters
+    ----------
+    freqs : numpy.ndarray
+        Bin centre frequencies in Hz.
+    f0_hz : float
+        Fundamental frequency in Hz.
+    harmonics : iterable of int
+        Harmonic numbers to include (1 = the fundamental).
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean mask over ``freqs``: bins within 3 % (at least one bin) of a
+        listed harmonic, restricted to ``ONSET_FMIN_HZ``-``ONSET_FMAX_HZ``.
+    """
+    band = (freqs >= ONSET_FMIN_HZ) & (freqs <= ONSET_FMAX_HZ)
+    mask = np.zeros_like(band)
+    bin_width = freqs[1] - freqs[0]
+    for h in harmonics:
+        f = h * f0_hz
+        if f > ONSET_FMAX_HZ:
+            break
+        mask |= np.abs(freqs - f) <= max(1.01 * bin_width, 0.03 * f)
+    return mask & band
+
+
+def onset_flux(onset_time, times, flux):
+    """Sum each bin's spectral flux within ``REATTACK_WINDOW`` of an onset.
+
+    Parameters
+    ----------
+    onset_time : float
+        Onset time in seconds.
+    times, flux : numpy.ndarray
+        Frame times and per-bin flux from :func:`spectral_flux`.
+
+    Returns
+    -------
+    numpy.ndarray
+        Flux per frequency bin around the onset.
+    """
+    lo, hi = np.searchsorted(times, [onset_time - REATTACK_WINDOW, onset_time + REATTACK_WINDOW])
+    return flux[:, lo : hi + 1].sum(axis=1)
+
+
+def correct_subharmonic(onset_time, pitch_hz, freqs, times, flux):
+    """Undo pitch estimates that are a subharmonic of the note really played.
+
+    If the melody plays C5 while the accompaniment holds C4, the mixture is
+    periodic at C4 and a monophonic tracker reports C4. The onset tells them
+    apart: the attack adds energy to the partials of the *new* note (C5, C6,
+    G6, ...) but hardly to the partials of C4 that are not also partials of
+    C5 (C4, G5, E6, ...). For k = 2 and 3, if those "only f" partials got
+    less than ``SUBHARMONIC_RATIO`` of the per-bin flux that the partials of
+    k*f got, the pitch becomes k*f; this repeats so 4*f can be reached.
+
+    Parameters
+    ----------
+    onset_time : float
+        Onset time in seconds.
+    pitch_hz : float
+        Pitch estimate in Hz.
+    freqs, times, flux : numpy.ndarray
+        Output of :func:`spectral_flux`.
+
+    Returns
+    -------
+    float
+        The corrected pitch in Hz (often unchanged).
+    """
+    attack = onset_flux(onset_time, times, flux)
+    pitch = float(pitch_hz)
+    for _ in range(3):
+        for k in (2, 3):
+            candidate = k * pitch
+            if candidate > FMAX_HZ:
+                continue
+            own = harmonic_bins(freqs, candidate, range(1, 7))
+            rest = harmonic_bins(freqs, pitch, [h for h in range(1, 6 * k + 1) if h % k]) & ~own
+            if not own.any() or not rest.any():
+                continue
+            reference = float(attack[own].mean())
+            if reference > 0 and float(attack[rest].mean()) < SUBHARMONIC_RATIO * reference:
+                pitch = candidate
+                break
+        else:
+            return pitch
+    return pitch
+
+
 def harmonic_flux_ratio(onset_time, pitch_hz, freqs, times, flux):
     """Measure how much of an onset's spectral flux belongs to one note.
 
@@ -675,40 +786,38 @@ def harmonic_flux_ratio(onset_time, pitch_hz, freqs, times, flux):
         Relative share of the flux on the note's harmonics (0 if no flux).
     """
     band = (freqs >= ONSET_FMIN_HZ) & (freqs <= ONSET_FMAX_HZ)
-    harmonic = np.zeros_like(band)
-    bin_width = freqs[1] - freqs[0]
-    for h in range(1, 9):
-        f = h * pitch_hz
-        if f > ONSET_FMAX_HZ:
-            break
-        harmonic |= np.abs(freqs - f) <= max(1.01 * bin_width, 0.03 * f)
-    harmonic &= band
+    harmonic = harmonic_bins(freqs, pitch_hz, range(1, 9))
     if not harmonic.any():
         return 0.0
-    lo, hi = np.searchsorted(times, [onset_time - REATTACK_WINDOW, onset_time + REATTACK_WINDOW])
-    window = flux[:, lo : hi + 1]
-    total = float(window[band].sum())
+    attack = onset_flux(onset_time, times, flux)
+    total = float(attack[band].sum())
     if not total > 0:
         return 0.0
-    share = float(window[harmonic].sum()) / total
+    share = float(attack[harmonic].sum()) / total
     return share / (harmonic.sum() / float(band.sum()))
 
 
 def rearticulation_mask(onset_times, pitches, f0_times, f0, confidence, flux_data):
     """Flag onsets that do not start a new melody note.
 
-    An onset whose pitch matches the pitch sounding just before it (within
-    ``SAME_PITCH_SEMITONES``, measured over ``PREVIOUS_PITCH_WINDOW``) is
-    either a repeated note or something happening *under* a held note: a
-    drum hit, a chord change in the accompaniment, the note's own release.
-    It is kept only if the note's harmonics carry the onset's spectral flux
-    (``harmonic_flux_ratio >= REATTACK_RATIO``). Onsets that follow silence
-    or change pitch are always kept.
+    An onset whose pitch matches the note already sounding is either a
+    repeated note or something happening *under* a held note: a drum hit, a
+    chord change in the accompaniment, the note's own release. The sounding
+    note is judged two ways: the f0 track just before the onset (over
+    ``PREVIOUS_PITCH_WINDOW``) and the previous accepted note, if it started
+    less than ``HELD_NOTE_MAX`` ago. "Matches" means within
+    ``SAME_PITCH_SEMITONES`` of one of ``RELATED_INTERVALS`` (unison, octave,
+    twelfth, two octaves) up or down, because a pitch tracker that loses a
+    held note under a drum hit typically drops to one of its subharmonics.
+
+    Such an onset is kept only if its own harmonics carry the onset's
+    spectral flux (``harmonic_flux_ratio >= REATTACK_RATIO``). Onsets after
+    silence, or moving to an unrelated pitch, are always kept.
 
     Parameters
     ----------
     onset_times : numpy.ndarray
-        Onset times in seconds.
+        Onset times in seconds, ascending.
     pitches : numpy.ndarray
         Pitch in Hz of the note starting at each onset.
     f0_times, f0, confidence : numpy.ndarray
@@ -722,16 +831,26 @@ def rearticulation_mask(onset_times, pitches, f0_times, f0, confidence, flux_dat
         Boolean mask, True for onsets to keep.
     """
     keep = np.ones(len(onset_times), dtype=bool)
+    last = None  # (time, semitones) of the last accepted note
     for i, (t, hz) in enumerate(zip(onset_times, pitches)):
+        semitones = 12.0 * np.log2(hz)
+        references = []
         lo, hi = np.searchsorted(f0_times, [t + PREVIOUS_PITCH_WINDOW[0], t + PREVIOUS_PITCH_WINDOW[1]])
         before = f0[lo:hi]
         voiced = np.isfinite(before) & (before > 0)
-        if voiced.sum() < 2:
-            continue  # follows silence or an unvoiced stretch: a new note
-        previous = weighted_median(12.0 * np.log2(before[voiced]), confidence[lo:hi][voiced])
-        if abs(12.0 * np.log2(hz) - previous) > SAME_PITCH_SEMITONES:
-            continue  # the pitch changed: a new note
-        keep[i] = harmonic_flux_ratio(t, hz, *flux_data) >= REATTACK_RATIO
+        if voiced.sum() >= 2:
+            references.append(weighted_median(12.0 * np.log2(before[voiced]), confidence[lo:hi][voiced]))
+        if last is not None and t - last[0] <= HELD_NOTE_MAX:
+            references.append(last[1])
+        related = any(
+            abs(abs(semitones - ref) - interval) <= SAME_PITCH_SEMITONES
+            for ref in references
+            for interval in RELATED_INTERVALS
+        )
+        if related:
+            keep[i] = harmonic_flux_ratio(t, hz, *flux_data) >= REATTACK_RATIO
+        if keep[i]:
+            last = (t, semitones)
     return keep
 
 
@@ -777,10 +896,13 @@ def merge_same_pitch(times, strengths, pitches, min_gap=SAME_PITCH_MIN_GAP):
     return keep
 
 
-def estimate_beats(y, sr, hop_length=512):
+def estimate_beats(y, sr, hop_length=HOP):
     """Estimate the tempo and beat times.
 
-    Implausible results -- fewer than ``MIN_BEATS`` beats, or a tempo outside
+    The beat tracker runs on a full-band onset envelope (drums matter here)
+    with a 1024-point FFT and a 256-sample hop, which places beats about
+    20 ms closer to the actual hits than librosa's defaults. Implausible
+    results -- fewer than ``MIN_BEATS`` beats, or a tempo outside
     ``TEMPO_RANGE`` (as for a recording of a few isolated notes) -- are
     reported as unknown.
 
@@ -802,7 +924,8 @@ def estimate_beats(y, sr, hop_length=512):
     """
     librosa = load_librosa()
     try:
-        tempo, frames = librosa.beat.beat_track(y=y, sr=sr, hop_length=hop_length, units="frames")
+        env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length, n_fft=1024)
+        tempo, frames = librosa.beat.beat_track(onset_envelope=env, sr=sr, hop_length=hop_length, units="frames")
     except Exception as exc:
         print(f"beat tracking failed: {exc}", file=sys.stderr)
         return None, []
@@ -871,6 +994,15 @@ def find_notes(y, sr):
     librosa = load_librosa()
     duration = len(y) / float(sr)
     f0_times, f0, confidence, source = track_melody(y, sr)
+    flux_data = spectral_flux(y, sr)
+
+    def measure(times, strengths):
+        """Pitch each onset, correct subharmonics, drop unvoiced onsets."""
+        pitches = pitch_at_onsets(times, f0_times, f0, confidence, duration)
+        voiced = np.isfinite(pitches) & (pitches > 0)
+        times, strengths, pitches = times[voiced], strengths[voiced], pitches[voiced]
+        pitches = np.array([correct_subharmonic(t, p, *flux_data) for t, p in zip(times, pitches)])
+        return times, strengths, pitches.reshape(-1)
 
     env = onset_envelope(y, sr)
     frames = detect_onsets(env, sr)
@@ -879,20 +1011,14 @@ def find_notes(y, sr):
 
     loud = rms_gate(times, y, sr)
     times, strengths = merge_close_onsets(times[loud], strengths[loud])
-
-    pitches = pitch_at_onsets(times, f0_times, f0, confidence, duration)
-    voiced = np.isfinite(pitches) & (pitches > 0)
-    times, strengths, pitches = times[voiced], strengths[voiced], pitches[voiced]
+    times, strengths, pitches = measure(times, strengths)
 
     if times.size:
-        new_note = rearticulation_mask(times, pitches, f0_times, f0, confidence, spectral_flux(y, sr))
+        new_note = rearticulation_mask(times, pitches, f0_times, f0, confidence, flux_data)
         times, strengths, pitches = times[new_note], strengths[new_note], pitches[new_note]
         distinct = merge_same_pitch(times, strengths, pitches)
-        times, strengths = times[distinct], strengths[distinct]
         # Removing notes lets the pitch windows of their neighbours grow: re-measure.
-        pitches = pitch_at_onsets(times, f0_times, f0, confidence, duration)
-        voiced = np.isfinite(pitches) & (pitches > 0)
-        times, strengths, pitches = times[voiced], strengths[voiced], pitches[voiced]
+        times, strengths, pitches = measure(times[distinct], strengths[distinct])
 
     return times, pitches, normalise_strengths(strengths), source
 

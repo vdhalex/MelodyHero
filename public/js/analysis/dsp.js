@@ -95,20 +95,21 @@ export function decimate(x, factor, { tapsPerFactor = 16 } = {}) {
   if (factor === 1) return Float32Array.from(x);
   const h = designLowpassFIR(tapsPerFactor * factor + 1, 0.45 / factor);
   const taps = h.length;
-  const m = (taps - 1) >> 1;
+  const m = (taps - 1) >> 1; // centre tap; h is symmetric: h[m - k] === h[m + k]
   const n = x.length;
   const outLen = Math.ceil(n / factor);
   const out = new Float32Array(outLen);
   for (let j = 0; j < outLen; j++) {
     const c = j * factor;
-    const start = c - m;
-    let acc = 0;
-    if (start >= 0 && start + taps <= n) {
-      for (let k = 0; k < taps; k++) acc += h[k] * x[start + k];
+    let acc = h[m] * x[c];
+    if (c - m >= 0 && c + m < n) {
+      for (let k = 1; k <= m; k++) acc += h[m + k] * (x[c - k] + x[c + k]);
     } else {
-      const k0 = Math.max(0, -start);
-      const k1 = Math.min(taps, n - start);
-      for (let k = k0; k < k1; k++) acc += h[k] * x[start + k];
+      for (let k = 1; k <= m; k++) {
+        const l = c - k >= 0 ? x[c - k] : 0;
+        const r = c + k < n ? x[c + k] : 0;
+        acc += h[m + k] * (l + r);
+      }
     }
     out[j] = acc;
   }
@@ -148,19 +149,21 @@ export class RealFFT {
     this.n = n;
     const m = n >> 1;
     this.m = m;
-    // complex FFT twiddles for size m: exp(-2πik/m), k < m/2
-    this.cos = new Float64Array(m >> 1 || 1);
-    this.sin = new Float64Array(m >> 1 || 1);
-    for (let k = 0; k < m >> 1; k++) {
-      this.cos[k] = Math.cos((2 * Math.PI * k) / m);
-      this.sin[k] = -Math.sin((2 * Math.PI * k) / m);
-    }
     // split twiddles exp(-2πik/n), k <= m
     this.wr = new Float64Array(m + 1);
     this.wi = new Float64Array(m + 1);
     for (let k = 0; k <= m; k++) {
       this.wr[k] = Math.cos((2 * Math.PI * k) / n);
       this.wi[k] = -Math.sin((2 * Math.PI * k) / n);
+    }
+    // per-stage twiddles stored contiguously (stage with half-size h at offset h)
+    this.twr = new Float64Array(Math.max(2, m));
+    this.twi = new Float64Array(Math.max(2, m));
+    for (let half = 1; half < m; half <<= 1) {
+      for (let k = 0; k < half; k++) {
+        this.twr[half + k] = Math.cos((Math.PI * k) / half);
+        this.twi[half + k] = -Math.sin((Math.PI * k) / half);
+      }
     }
     // bit reversal permutation for size m
     this.rev = new Uint32Array(m);
@@ -186,20 +189,39 @@ export class RealFFT {
         t = im[i]; im[i] = im[j]; im[j] = t;
       }
     }
-    const cosT = this.cos;
-    const sinT = this.sin;
     const sgn = inverse ? -1 : 1;
-    for (let size = 2; size <= m; size <<= 1) {
-      const half = size >> 1;
-      const step = m / size;
+    // size-2 and size-4 butterflies need no twiddle multiplications
+    for (let a = 0; a < m; a += 2) {
+      const b = a + 1;
+      const tr = re[b], ti = im[b];
+      re[b] = re[a] - tr; im[b] = im[a] - ti;
+      re[a] += tr; im[a] += ti;
+    }
+    if (m >= 4) {
+      for (let a = 0; a < m; a += 4) {
+        // k = 0: w = 1
+        let tr = re[a + 2], ti = im[a + 2];
+        re[a + 2] = re[a] - tr; im[a + 2] = im[a] - ti;
+        re[a] += tr; im[a] += ti;
+        // k = 1: w = -i (forward) or +i (inverse)
+        const xr = sgn * im[a + 3], xi = -sgn * re[a + 3];
+        re[a + 3] = re[a + 1] - xr; im[a + 3] = im[a + 1] - xi;
+        re[a + 1] += xr; im[a + 1] += xi;
+      }
+    }
+    const twr = this.twr;
+    const twi = this.twi;
+    for (let half = 4; half < m; half <<= 1) {
+      const size = half << 1;
       for (let start = 0; start < m; start += size) {
-        for (let k = 0, t = 0; k < half; k++, t += step) {
-          const wr = cosT[t];
-          const wi = sgn * sinT[t];
+        for (let k = 0; k < half; k++) {
+          const wr = twr[half + k];
+          const wi = sgn * twi[half + k];
           const a = start + k;
           const b = a + half;
-          const xr = re[b] * wr - im[b] * wi;
-          const xi = re[b] * wi + im[b] * wr;
+          const br = re[b], bi = im[b];
+          const xr = br * wr - bi * wi;
+          const xi = br * wi + bi * wr;
           re[b] = re[a] - xr;
           im[b] = im[a] - xi;
           re[a] += xr;
@@ -322,6 +344,14 @@ export function analyzeFrames(x, sampleRate, {
   const win = hannWindow(nFft);
   const filters = logFilterbank(nFft, sampleRate, { fmin, fmax, bandsPerOctave });
   const nBands = filters.length;
+  // flatten the filterbank into typed arrays for the inner loop
+  const fStart = new Int32Array(nBands);
+  const fLen = new Int32Array(nBands);
+  const fOff = new Int32Array(nBands);
+  let total = 0;
+  filters.forEach((f, b) => { fStart[b] = f.start; fLen[b] = f.weights.length; fOff[b] = total; total += f.weights.length; });
+  const fW = new Float32Array(total);
+  filters.forEach((f, b) => fW.set(f.weights, fOff[b]));
   const frames = Math.max(1, Math.floor(x.length / hop) + 1);
   const bands = new Float32Array(frames * nBands);
   const rms = new Float32Array(frames);
@@ -349,9 +379,9 @@ export function analyzeFrames(x, sampleRate, {
     for (let k = 0; k <= half; k++) mag[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]) * scale;
     const o = f * nBands;
     for (let b = 0; b < nBands; b++) {
-      const { start, weights } = filters[b];
+      const st = fStart[b], len = fLen[b], off = fOff[b];
       let acc = 0;
-      for (let j = 0; j < weights.length; j++) acc += weights[j] * mag[start + j];
+      for (let j = 0; j < len; j++) acc += fW[off + j] * mag[st + j];
       bands[o + b] = acc;
     }
     // RMS of the hop-long block centred on the frame
@@ -367,25 +397,37 @@ export function analyzeFrames(x, sampleRate, {
   return { bands, nBands, rms, frames, filters };
 }
 
-/** Sliding median of `src[offset + i*stride]`, i < n, over ±radius, into dst (same layout). */
+/**
+ * Sliding median of `src[offset + i*stride]`, i < n, over ±radius, written to
+ * dst with the same layout. `win` is scratch space of length >= 2*radius+1;
+ * the window is kept sorted with binary search + shifting (tiny windows).
+ */
 function slidingMedianStrided(src, dst, offset, stride, n, radius, win) {
-  win.length = 0;
-  const insert = (v) => {
-    let lo = 0, hi = win.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (win[mid] < v) lo = mid + 1; else hi = mid; }
-    win.splice(lo, 0, v);
-  };
-  const remove = (v) => {
-    let lo = 0, hi = win.length;
-    while (lo < hi) { const mid = (lo + hi) >> 1; if (win[mid] < v) lo = mid + 1; else hi = mid; }
-    win.splice(lo, 1);
-  };
-  for (let i = 0; i < Math.min(n, radius); i++) insert(src[offset + i * stride]);
-  for (let i = 0; i < n; i++) {
-    if (i + radius < n) insert(src[offset + (i + radius) * stride]);
-    if (i - radius - 1 >= 0) remove(src[offset + (i - radius - 1) * stride]);
-    const h = win.length >> 1;
-    dst[offset + i * stride] = win.length % 2 ? win[h] : 0.5 * (win[h - 1] + win[h]);
+  let len = 0;
+  for (let i = -radius; i < n; i++) {
+    // add the sample entering the window
+    const ia = i + radius;
+    if (ia < n) {
+      const v = src[offset + ia * stride];
+      let lo = 0, hi = len;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (win[mid] < v) lo = mid + 1; else hi = mid; }
+      for (let j = len; j > lo; j--) win[j] = win[j - 1];
+      win[lo] = v;
+      len++;
+    }
+    // drop the sample leaving it
+    const ir = i - radius - 1;
+    if (ir >= 0) {
+      const v = src[offset + ir * stride];
+      let lo = 0, hi = len;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (win[mid] < v) lo = mid + 1; else hi = mid; }
+      len--;
+      for (let j = lo; j < len; j++) win[j] = win[j + 1];
+    }
+    if (i >= 0) {
+      const h = len >> 1;
+      dst[offset + i * stride] = len % 2 ? win[h] : 0.5 * (win[h - 1] + win[h]);
+    }
   }
 }
 
@@ -398,7 +440,7 @@ function slidingMedianStrided(src, dst, offset, stride, n, radius, win) {
 export function harmonicMask(bands, nBands, frames, { timeRadius = 6, freqRadius = 8, power = 2 } = {}) {
   const H = new Float32Array(bands.length);
   const P = new Float32Array(bands.length);
-  const win = [];
+  const win = new Float32Array(2 * Math.max(timeRadius, freqRadius) + 2);
   for (let b = 0; b < nBands; b++) slidingMedianStrided(bands, H, b, nBands, frames, timeRadius, win);
   for (let f = 0; f < frames; f++) slidingMedianStrided(bands, P, f * nBands, 1, nBands, freqRadius, win);
   const out = new Float32Array(bands.length);

@@ -9,7 +9,7 @@
 
 import {
   resampleForAnalysis, analyzeFrames, spectralFlux, harmonicMask, highpass, pickPeaks, parabolicPeak, percentile,
-  median, Yin, hzToMidi, estimateTempo, beatGrid, mixToMono, RealFFT, hannWindow,
+  median, Yin, hzToMidi, midiToHz, estimateTempo, beatGrid, mixToMono, RealFFT, hannWindow,
 } from './dsp.js';
 
 export const ANALYSIS_VERSION = 2;
@@ -34,13 +34,21 @@ export const DEFAULT_PARAMS = Object.freeze({
   yinFmax: 2100,
   yinThreshold: 0.15,
   yinMaxAperiodicity: 0.3,
+  yinHop: 0.01,           // s between YIN frames after an onset
   minPitchFrames: 4,      // a pitch needs this many agreeing YIN frames...
   minPitchFraction: 0.5,  // ...or this fraction of the frames tried
   reattackRatio: 2,       // same-pitch onset needs this much partial-energy rise
   reattackBefore: [4, 2], // frames before the onset peak where the dip is looked for
   minClusterFraction: 0.2, // secondary YIN pitch clusters considered as candidates
-  topClusterBonus: 1.25,  // salience head start of YIN's main cluster
-  yinTrust: 0.7,          // keep a YIN pitch whose salience is at least this share of the best
+  heldShare: 0.5,         // a held note "continues" unless something else rose twice as much
+  strongShare: 0.8,       // candidates within this share of the best rise compete on height
+  peakSeparation: 1.5,    // semitones; weaker salience peaks closer than this are merged
+  agreeSemitones: 1,      // a YIN cluster this close to the chosen candidate supplies the pitch
+  riseCap: 2,             // per-partial rise cap: a note needs several partials, a drum has one
+  minSalience: 1.5,       // rise needed to trust the salience over YIN
+  minSalienceWeak: 0,     // below minSalience, YIN alone needs at least this much rise
+  minSalienceUnvoiced: 3, // rise needed to accept an onset YIN found no pitch for
+  minRefinedFraction: 0.3,
   salienceHarmonics: 10,
   salienceDecay: 0.8,
   riseBefore: [-0.045, -0.03], // s around the onset: reference spectra (averaged)...
@@ -48,6 +56,7 @@ export const DEFAULT_PARAMS = Object.freeze({
   refineMaxAperiodicity: 0.6,
   registerMinNotes: 8,
   registerSpan: 24,       // notes further below the median note than this are dropped
+  unconfirmedRegisterSpan: 12,
 });
 
 const round = (v, digits) => {
@@ -277,7 +286,7 @@ export function analyzeSamples(channelData, sampleRate, { onProgress, signal, pa
       const pos = (m * hz) / binHz;
       const k = Math.floor(pos);
       if (k + 1 > maxBin) break;
-      sum += w * Math.max(rise[k], rise[k + 1]);
+      sum += w * Math.min(P.riseCap, Math.max(rise[k], rise[k + 1]));
     }
     return sum;
   };
@@ -286,18 +295,27 @@ export function analyzeSamples(channelData, sampleRate, { onProgress, signal, pa
   const gridStep = 1 / 3;
   const gridN = Math.floor((gridHi - gridLo) / gridStep) + 1;
   const gridScore = new Float64Array(gridN);
-  const bestOnGrid = () => {
-    let best = 0;
+  /** Local maxima of the salience over the semitone/3 grid, strongest first. */
+  const gridPeaks = () => {
+    for (let i = 0; i < gridN; i++) gridScore[i] = salience(midiToHz(gridLo + i * gridStep));
+    const out = [];
     for (let i = 0; i < gridN; i++) {
-      gridScore[i] = salience(440 * 2 ** ((gridLo + i * gridStep - 69) / 12));
-      if (gridScore[i] > gridScore[best]) best = i;
+      const v = gridScore[i];
+      if (v <= 0) continue;
+      if ((i > 0 && gridScore[i - 1] > v) || (i < gridN - 1 && gridScore[i + 1] >= v)) continue;
+      out.push({ midi: gridLo + parabolicPeak(gridScore, i) * gridStep, score: v });
     }
-    return { midi: gridLo + parabolicPeak(gridScore, best) * gridStep, score: gridScore[best] };
+    out.sort((a, b) => b.score - a.score);
+    // one peak per neighbourhood: low partials are only a few FFT bins apart,
+    // so a single note smears over adjacent grid points
+    const kept = [];
+    for (const p of out) if (!kept.some((q) => Math.abs(q.midi - p.midi) < P.peakSeparation)) kept.push(p);
+    return kept;
   };
 
   const xp = P.yinHighpass > 0 ? highpass(x, sr, P.yinHighpass) : x;
   const yin = new Yin(sr, { fmin: P.yinFmin, fmax: P.yinFmax, threshold: P.yinThreshold, maxAperiodicity: P.yinMaxAperiodicity });
-  const yinHop = Math.round(0.008 * sr);
+  const yinHop = Math.round(P.yinHop * sr);
   let notes = [];
   for (let k = 0; k < onsets.length; k++) {
     const o = onsets[k];
@@ -325,35 +343,48 @@ export function analyzeSamples(channelData, sampleRate, { onProgress, signal, pa
     if (dbg) (debug.onsets ||= []).push(dbg);
     const prev = notes.length ? notes[notes.length - 1] : null;
     const np = notePitch(est, tried, P, prev ? prev.midi : null);
-    if (np === null) { if (dbg) dbg.reason = 'unpitched'; continue; }
+    computeRise(o.time);
+    const peaks = gridPeaks();
+    const G = peaks.length ? peaks[0].score : 0;
+    if (dbg) { dbg.G = G; dbg.peaks = peaks.slice(0, 4).map((p) => `${p.midi.toFixed(1)}:${p.score.toFixed(2)}`); }
 
-    let midi;
-    if (prev && (np.held || Math.abs(np.midi - prev.midi) < 0.6) && o.time - prev.time < 4) {
-      // YIN says the previous note simply carries on; the re-attack check
-      // below decides whether it was struck again
+    let midi = null;
+    let path = '';
+    // the melody is the upper voice: the highest of the strongly rising candidates
+    let target = null;
+    for (const p of peaks) if (p.score >= P.strongShare * G && (!target || p.midi > target.midi)) target = p;
+    if (np && prev && (np.held || Math.abs(np.midi - prev.midi) < 0.6) && o.time - prev.time < 4 &&
+        (!target || target.midi < prev.midi + 0.5 || salience(midiToHz(prev.midi)) >= P.heldShare * G)) {
+      // YIN says the previous note simply carries on and nothing above it
+      // started: the re-attack check below decides whether it was struck again
       midi = np.midi;
-    } else {
-      computeRise(o.time);
-      const grid = bestOnGrid();
-      let pick = null;
-      for (const c of np.clusters) {
-        const sc = salience(440 * 2 ** ((c.midi - 69) / 12)) * (c === np.clusters[0] ? P.topClusterBonus : 1);
-        if (sc >= P.yinTrust * grid.score && (!pick || sc > pick.sc)) pick = { sc, midi: c.midi };
-      }
-      if (pick) {
-        midi = pick.midi;
+      path = 'continuing';
+    } else if (G >= (np ? P.minSalience : P.minSalienceUnvoiced)) {
+      const agree = np ? np.clusters.find((c) => Math.abs(c.midi - target.midi) <= P.agreeSemitones) : null;
+      if (agree) {
+        midi = agree.midi;
+        path = 'yin+salience';
       } else {
-        const hint = 440 * 2 ** ((grid.midi - 69) / 12);
+        const hint = midiToHz(target.midi);
         const refined = [];
         for (const s of starts) {
           const r = yin.estimateNear(xp, s, hint, 0.7, W);
           if (r.f0 > 0 && r.aperiodicity < P.refineMaxAperiodicity) refined.push(hzToMidi(r.f0));
         }
-        midi = refined.length ? median(refined) : grid.midi;
-        if (dbg) dbg.refined = refined.length;
+        if (refined.length >= Math.max(1, P.minRefinedFraction * starts.length)) {
+          midi = median(refined);
+          path = 'salience';
+        } else if (np) {
+          midi = target.midi;
+          path = 'salience-grid';
+        }
       }
-      if (dbg) { dbg.grid = grid; dbg.pick = pick; }
+    } else if (np && G >= P.minSalienceWeak) {
+      midi = np.midi;
+      path = 'yin-weak';
     }
+    if (dbg) dbg.path = path;
+    if (midi === null) { if (dbg) dbg.reason = np ? 'weak' : 'unpitched'; continue; }
     const pitch = 440 * 2 ** ((midi - 69) / 12);
 
     // same pitch as the note sounding before it: only a real re-attack of that
@@ -368,15 +399,17 @@ export function analyzeSamples(channelData, sampleRate, { onProgress, signal, pa
       if (ratio < P.reattackRatio) { if (dbg) dbg.reason = 'no-reattack'; continue; }
     }
     if (dbg) dbg.kept = true;
-    notes.push({ time: o.time, midi, strength: o.strength, dbg });
+    notes.push({ time: o.time, midi, strength: o.strength, confirmed: path !== 'salience-grid', dbg });
   }
 
   // second pass: the melody is the upper voice; notes far below the song's
   // melodic register are the bass line peeking through between melody notes
+  // (pitches no YIN frame confirmed get a tighter floor: in a mix they are
+  // mostly bass notes and chord changes under a held melody note)
   if (notes.length >= P.registerMinNotes) {
-    const floor = median(notes.map((n) => n.midi)) - P.registerSpan;
+    const center = median(notes.map((n) => n.midi));
     notes = notes.filter((n) => {
-      if (n.midi >= floor) return true;
+      if (n.midi >= center - (n.confirmed ? P.registerSpan : P.unconfirmedRegisterSpan)) return true;
       if (n.dbg) { n.dbg.reason = 'below-register'; n.dbg.kept = false; }
       return false;
     });
