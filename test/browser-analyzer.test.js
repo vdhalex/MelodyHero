@@ -207,18 +207,16 @@ describe('edge cases', () => {
 });
 
 describe('bundled samples', () => {
-  const scale = `${SAMPLES_DIR}c-major-scale.wav`;
-  test('c-major-scale.wav gives a mostly ascending pitch sequence', { skip: !existsSync(scale) && 'sample missing' }, (t) => {
-    const wav = decodeWav(readFileSync(scale));
+  // A short recording from the original project: three held notes, G3 G3 B3.
+  const clip = fileURLToPath(new URL('./fixtures/three-notes.wav', import.meta.url));
+  test('three-notes.wav gives G3 G3 B3', { skip: !existsSync(clip) && 'fixture missing' }, (t) => {
+    const wav = decodeWav(readFileSync(clip));
     const a = analyzeSamples(mixToMono(wav.channels), wav.sampleRate);
     assertValidAnalysis(a);
     const midis = a.notes.map((n) => n.midi);
     t.diagnostic(`notes: ${midis.map((m) => m.toFixed(2)).join(', ')}`);
-    assert.ok(midis.length >= 3, 'at least three notes');
-    let ascending = 0;
-    for (let i = 1; i < midis.length; i++) if (midis[i] >= midis[i - 1] - 0.5) ascending++;
-    assert.ok(ascending / (midis.length - 1) >= 0.75, 'mostly non-descending');
-    assert.ok(midis[midis.length - 1] > midis[0], 'ends higher than it starts');
+    assert.equal(midis.length, 3, 'three notes');
+    [55, 55, 59].forEach((want, i) => assert.ok(Math.abs(midis[i] - want) < 0.5, `note ${i} near MIDI ${want}`));
   });
 
   // Reported, not asserted: the demo song is produced elsewhere and may change.
