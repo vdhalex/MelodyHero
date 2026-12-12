@@ -1,0 +1,16 @@
+# Python dependencies of the melody analyzer (analysis/analyze.py).
+#   python3 -m pip install -r analysis/requirements.txt
+librosa>=0.10
+numpy>=1.22
+scipy>=1.8
+soundfile>=0.12
+
+# Tests: python3 -m pytest analysis -q
+pytest>=7
+
+# Optional: the MTG Melodia melody extractor. analyze.py uses it when it is
+# importable and reports "source": "python-melodia"; otherwise it falls back to
+# librosa.pyin ("python-pyin"). Melodia is a binary Vamp plugin that pip cannot
+# install (download it from the MTG and put it on VAMP_PATH), and the `vamp`
+# host module does not build on recent Python versions, so it is not listed:
+#   vamp>=1.1

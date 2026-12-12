@@ -1,0 +1,16 @@
+[
+  {
+    "id": "lantern-run",
+    "title": "Lantern Run",
+    "artist": "MelodyHero (original)",
+    "audio": "samples/lantern-run.wav",
+    "analysis": "samples/lantern-run.analysis.json"
+  },
+  {
+    "id": "trumpet",
+    "title": "Trumpet Line",
+    "artist": "Test recording",
+    "audio": "samples/trumpet.wav",
+    "analysis": "samples/trumpet.analysis.json"
+  }
+]

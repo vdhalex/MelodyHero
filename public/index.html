@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0b0820" />
+    <meta name="description" content="Turn any song into a rhythm game. MelodyHero finds the melody and you play it on four keys." />
+    <title>Melody Hero</title>
+    <link rel="icon" href="assets/favicon.png" />
+    <link rel="preload" href="assets/fonts/orbitron.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="styles.css" />
+    <script type="module" src="js/main.js"></script>
+  </head>
+  <body class="mode-menu">
+    <canvas id="stage" aria-label="Note highway"></canvas>
+
+    <div class="topbar">
+      <button class="icon-btn" id="btn-pause" type="button" aria-label="Pause" title="Pause (Esc)">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" /><rect x="14" y="5" width="4" height="14" rx="1" /></svg>
+      </button>
+      <button class="icon-btn" id="btn-settings" type="button" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7.6 7.6 0 0 0-1.7-1L15 3.5h-4l-.4 2.5a7.6 7.6 0 0 0-1.7 1l-2.4-1-2 3.4L6.6 11a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7.6 7.6 0 0 0 1.7 1l.4 2.5h4l.4-2.5a7.6 7.6 0 0 0 1.7-1l2.4 1 2-3.4zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)" /></svg>
+      </button>
+      <button class="icon-btn" id="btn-mute" type="button" aria-label="Mute" aria-pressed="false" title="Mute (M)">
+        <svg class="on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" /><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke-width="2" stroke-linecap="round" /></svg>
+        <svg class="off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9h4l5-4v14l-5-4H4z" /><path d="M16.5 9.5l5 5m0-5l-5 5" fill="none" stroke-width="2" stroke-linecap="round" /></svg>
+      </button>
+    </div>
+
+    <main id="screen-menu" class="screen">
+      <div class="panel menu">
+        <h1 class="logo">Melody<span>Hero</span></h1>
+        <p class="tagline">Drop in a song. We find the melody. You play it.</p>
+
+        <label class="dropzone" id="dropzone">
+          <input type="file" id="file-input" accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a" />
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>
+          <span class="dz-title">Drop an audio file</span>
+          <span class="dz-sub">or click to choose · WAV, MP3, OGG, FLAC</span>
+        </label>
+
+        <h2 class="section-title">Or pick a track</h2>
+        <ul class="song-list" id="song-list"></ul>
+
+        <div class="menu-row">
+          <div class="segmented" role="radiogroup" aria-label="Difficulty" id="difficulty">
+            <button type="button" role="radio" data-value="easy">Easy</button>
+            <button type="button" role="radio" data-value="normal">Normal</button>
+            <button type="button" role="radio" data-value="hard">Hard</button>
+          </div>
+        </div>
+        <p class="hint keys-hint">
+          Play with <kbd>D</kbd><kbd>F</kbd><kbd>J</kbd><kbd>K</kbd>: try them now.
+          <kbd>Esc</kbd> pauses.
+        </p>
+        <p class="hint touch-hint">Tap the four lanes in time with the notes.</p>
+      </div>
+    </main>
+
+    <section id="screen-loading" class="screen hidden" aria-live="polite">
+      <div class="panel compact">
+        <div class="eyebrow">Loading</div>
+        <h2 id="loading-title">Song</h2>
+        <div class="progress"><div class="progress-bar" id="loading-bar"></div></div>
+        <p class="muted" id="loading-stage">Decoding…</p>
+        <button class="btn ghost" id="btn-cancel" type="button">Cancel</button>
+      </div>
+    </section>
+
+    <section id="screen-pause" class="screen hidden">
+      <div class="panel compact">
+        <h2>Paused</h2>
+        <div class="stack">
+          <button class="btn primary" data-action="resume" type="button">Resume <kbd>Esc</kbd></button>
+          <button class="btn" data-action="restart" type="button">Restart <kbd>R</kbd></button>
+          <button class="btn ghost" data-action="quit" type="button">Song select</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="screen-results" class="screen hidden">
+      <div class="panel results">
+        <div class="eyebrow" id="results-song"></div>
+        <div class="results-top">
+          <div class="grade" id="results-grade">S</div>
+          <div>
+            <div class="badges">
+              <span class="badge best" id="badge-best">New best</span>
+              <span class="badge fc" id="badge-fc">Full combo</span>
+            </div>
+            <div class="big-score" id="results-score">0</div>
+            <div class="muted" id="results-sub"></div>
+          </div>
+        </div>
+        <div class="judge-grid" id="results-judgements"></div>
+        <p class="timing-hint" id="results-timing"></p>
+        <div class="actions">
+          <button class="btn primary" data-action="restart" type="button">Play again <kbd>R</kbd></button>
+          <button class="btn ghost" data-action="quit" type="button">Song select</button>
+        </div>
+      </div>
+    </section>
+
+    <dialog id="settings">
+      <form method="dialog" class="panel settings">
+        <h2>Settings</h2>
+        <label class="field">
+          <span>Note speed <output id="out-speed"></output></span>
+          <input type="range" id="set-speed" min="0.5" max="2.5" step="0.1" />
+        </label>
+        <label class="field">
+          <span>Audio offset <output id="out-offset"></output></span>
+          <input type="range" id="set-offset" min="-200" max="200" step="5" />
+          <small>Raise it if you keep hitting late (e.g. Bluetooth headphones).</small>
+        </label>
+        <label class="field">
+          <span>Music volume <output id="out-music"></output></span>
+          <input type="range" id="set-music" min="0" max="1" step="0.05" />
+        </label>
+        <label class="field">
+          <span>Hit sounds <output id="out-sfx"></output></span>
+          <input type="range" id="set-sfx" min="0" max="1" step="0.05" />
+        </label>
+        <label class="check"><input type="checkbox" id="set-timing" /> Show early / late</label>
+        <label class="check"><input type="checkbox" id="set-reduced" /> Reduce effects (no shake, fewer particles)</label>
+        <button class="btn primary" value="close">Done</button>
+      </form>
+    </dialog>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    <noscript><p class="noscript">MelodyHero needs JavaScript.</p></noscript>
+  </body>
+</html>
