@@ -26,12 +26,27 @@ your timing.
 | Path | What it is |
 | --- | --- |
 | `server/` | Express app: serves `public/`, exposes `/api/health` and `/api/analyze`. |
-| `analysis/` | Python melody analysis (`analyze.py`), its tests and `requirements.txt`. |
+| `analysis/` | Python melody analysis (`analyze.py`), its tests, `requirements.txt`, and `evaluate.py` (scores an analysis against a ground-truth melody). |
 | `public/` | The game. Native ES modules, no build step. |
 | `public/js/analysis/` | In-browser fallback analyzer (same output schema as the Python one). |
 | `public/samples/` | Bundled songs plus their precomputed analysis JSON. |
-| `scripts/` | Dev tooling (precompute sample analyses). |
-| `test/` | `node --test` suites for the client logic and the server. |
+| `scripts/` | `build-samples.js` (precompute sample analyses) and `compose_lantern_run.py` (renders the demo song and its ground truth). |
+| `test/` | `node --test` suites for the client logic, clock, server and browser analyzer. |
+
+### Client modules (`public/js/`)
+
+| Module | Responsibility |
+| --- | --- |
+| `app.js` | Screen state machine, wiring, the per-frame update. |
+| `core/clock.js`, `core/loop.js` | Song clock (audio-driven or manual) and the single rAF loop. |
+| `audio/engine.js`, `audio/synth.js` | Mix bus, song playback, hit/miss/count-in sounds. |
+| `game/chart.js` | Analysis → chart: difficulty thinning, lane assignment. |
+| `game/session.js`, `game/scoring.js` | Judging presses, misses, combo, score, grade. |
+| `input/input.js` | Keyboard + multi-touch → timestamped lane presses. |
+| `render/renderer.js`, `render/effects.js`, `render/sprites.js` | Highway, HUD, particles/pop-ups, pre-baked sprites. |
+| `ui/ui.js`, `ui/storage.js` | DOM overlays; settings and personal bests in localStorage. |
+| `services/analysis.js` | Server analysis with browser fallback; sample loading. |
+| `capture.js` | `?capture` mode: deterministic frame-by-frame rendering for the demo video. |
 
 There is intentionally **no bundler**: the browser loads `public/js/main.js` as
 an ES module. The old project committed a webpack bundle that had been edited by
@@ -59,6 +74,9 @@ impossible.
 ```
 
 Consumers must tolerate extra keys. Producers must never emit NaN/Infinity.
+Onset times are latency-compensated: spectral-flux peaks trail the true attack
+by about one analysis hop, and a constant bias like that would make every note
+feel early (see `ONSET_LATENCY` in `analysis/analyze.py`).
 
 ### HTTP API
 

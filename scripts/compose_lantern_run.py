@@ -13,9 +13,9 @@ truth that the analyzer is evaluated against (``analysis/evaluate.py``)::
     public/samples/lantern-run.wav          44.1 kHz, mono, 16-bit PCM, peak -1 dBFS
     public/samples/lantern-run.truth.json   [{"time": seconds, "midi": int}, ...]
 
-Form (D major, 108 BPM, 4/4, 27 bars, about 61 s)::
+Form (D major, 108 BPM, 4/4, 27 bars, about 62 s)::
 
-    Intro  2 bars   G | A(sus4)                      pad, bass, hats
+    Intro  2 bars   G | A(sus4)                      pad, bass, kick and hats
     A      4 bars   D | F#m | G | A                  lead enters
     A'     4 bars   D | F#m | G A | D                answering phrase, cadence
     B      8 bars   Bm | G | D | A | Bm | G | Em | A contrast, builds to A5
@@ -699,7 +699,7 @@ def main():
     """Render the song and write the WAV file plus its ground-truth JSON."""
     here = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--out-dir", default=os.path.join(here, "..", "public", "samples"))
+    parser.add_argument("--out-dir", default=os.path.normpath(os.path.join(here, "..", "public", "samples")))
     args = parser.parse_args()
 
     audio, truth = render(np.random.default_rng(SEED))
@@ -708,8 +708,7 @@ def main():
     truth_path = os.path.join(args.out_dir, "lantern-run.truth.json")
     write_wav16(wav_path, audio)
     with open(truth_path, "w") as f:
-        json.dump(truth, f, indent=1)
-        f.write("\n")
+        f.write("[\n" + ",\n".join("  " + json.dumps(note) for note in truth) + "\n]\n")
     span = truth[-1]["time"] - truth[0]["time"]
     print(
         f"wrote {wav_path} ({len(audio) / SR:.1f} s, {BPM:g} BPM) and {truth_path} "

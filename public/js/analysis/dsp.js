@@ -638,6 +638,7 @@ export class Yin {
     this.br = new Float64Array(h); this.bi = new Float64Array(h);
     this.corr = new Float64Array(this.size);
     this.cmnd = new Float64Array(this.tauMax + 2);
+    this.diff = new Float64Array(this.tauMax + 2);
   }
 
   /** Samples one frame consumes: window + tauMax (+1 for interpolation). */
@@ -669,24 +670,28 @@ export class Yin {
     }
     this.fft.inverse(br, bi, this.corr);
     const corr = this.corr;
-    const d = this.cmnd;
+    const d = this.cmnd, raw = this.diff;
     // e_tau = sum_{j=tau}^{tau+W-1} x^2, slid incrementally
     let et = e0;
     d[0] = 1;
+    raw[0] = 0;
     let running = 0;
     for (let tau = 1; tau <= tauMax + 1; tau++) {
       const out = b[tau - 1], inn = b[tau - 1 + W];
       et += inn * inn - out * out;
       let diff = e0 + et - 2 * corr[tau];
       if (diff < 0) diff = 0;
+      raw[tau] = diff;
       running += diff;
       d[tau] = running > 0 ? (diff * tau) / running : 1;
     }
     return true;
   }
 
+  // Parabolic interpolation on the raw difference function, which is much closer
+  // to a parabola around its minimum than the cumulative-mean-normalised curve.
   _refine(tau) {
-    const d = this.cmnd;
+    const d = this.diff;
     if (tau > 1 && tau < this.tauMax + 1) {
       const y0 = d[tau - 1], y1 = d[tau], y2 = d[tau + 1];
       const den = y0 - 2 * y1 + y2;

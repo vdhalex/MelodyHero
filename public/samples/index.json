@@ -7,13 +7,6 @@
     "analysis": "samples/lantern-run.analysis.json"
   },
   {
-    "id": "c-major-scale",
-    "title": "C Major Scale",
-    "artist": "Test recording",
-    "audio": "samples/c-major-scale.wav",
-    "analysis": "samples/c-major-scale.analysis.json"
-  },
-  {
     "id": "trumpet",
     "title": "Trumpet Line",
     "artist": "Test recording",

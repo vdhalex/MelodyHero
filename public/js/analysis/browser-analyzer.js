@@ -399,12 +399,15 @@ export function analyzeSamples(channelData, sampleRate, { onProgress, signal, pa
       if (ratio < P.reattackRatio) { if (dbg) dbg.reason = 'no-reattack'; continue; }
     }
     if (dbg) dbg.kept = true;
-    notes.push({ time: o.time, midi, strength: o.strength, confirmed: path !== 'salience-grid', dbg });
+    // "confirmed": YIN's own (unrestricted) estimate backs this pitch. A pitch
+    // taken from the salience while YIN heard another voice is not confirmed.
+    const confirmed = path !== 'salience-grid' && !(path === 'salience' && np);
+    notes.push({ time: o.time, midi, strength: o.strength, confirmed, dbg });
   }
 
   // second pass: the melody is the upper voice; notes far below the song's
   // melodic register are the bass line peeking through between melody notes
-  // (pitches no YIN frame confirmed get a tighter floor: in a mix they are
+  // (pitches YIN did not confirm get a tighter floor: in a mix they are
   // mostly bass notes and chord changes under a held melody note)
   if (notes.length >= P.registerMinNotes) {
     const center = median(notes.map((n) => n.midi));

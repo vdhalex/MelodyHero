@@ -30,11 +30,13 @@ Pipeline
    subharmonic errors are caught by checking which partials were actually
    attacked at the onset, and corrected.
 7. **Re-articulation check.** An onset with the same pitch as the note
-   already sounding is kept only if that note's own harmonics carry the
-   onset's spectral flux (a real re-attack), not a drum hit or chord change
+   already sounding (or an octave or a twelfth away from it, as a tracker
+   mis-hears a held note) is kept only if its own harmonics carry the onset's
+   spectral flux: a real re-attack, rather than a drum hit or chord change
    underneath a held note, or the note's release. Same-pitch notes less than
    100 ms apart (slow attacks detected twice) are merged.
-8. **Tempo and beats** from ``librosa.beat.beat_track``.
+8. **Tempo and beats** from ``librosa.beat.beat_track``, reported as unknown
+   (``null`` / ``[]``) when the beat grid is implausible.
 
 Command line
 ------------
@@ -108,11 +110,11 @@ PREVIOUS_PITCH_WINDOW = (-0.100, -0.030)
 #: mis-hears the same note -- may be a re-articulation...
 SAME_PITCH_SEMITONES = 0.5
 RELATED_INTERVALS = (0.0, 12.0, 19.02, 24.0)
-#: The previous note counts as possibly still sounding for this long (seconds).
-HELD_NOTE_MAX = 1.5
 #: ...kept only if the note's harmonics get this many times their fair share of
 #: the spectral flux around the onset (see harmonic_flux_ratio).
 REATTACK_RATIO = 1.4
+#: The previous note counts as possibly still sounding for this long (seconds).
+HELD_NOTE_MAX = 1.5
 #: Half-width of the window over which onset flux is summed (seconds).
 REATTACK_WINDOW = 0.030
 #: A pitch f is replaced by k*f (k = 2, 3) when the partials of f that are not
@@ -124,7 +126,19 @@ SAME_PITCH_MIN_GAP = 0.100
 #: Plausible tempi (BPM), and the fewest beats that make a beat grid.
 TEMPO_RANGE = (30.0, 300.0)
 MIN_BEATS = 4
+#: A beat grid is only reported if at least this share of its beats fall within
+#: BEAT_ONSET_TOLERANCE seconds of an actual onset (music with a pulse scores
+#: 0.9+, a few isolated notes about 0.15).
+MIN_BEAT_SUPPORT = 0.4
+BEAT_ONSET_TOLERANCE = 0.070
 
+# Spectral flux peaks about one hop after a note's attack begins, so detected
+# onsets (and the beats tracked from the same kind of envelope) land late.
+# Measured on the synthetic demo song against its ground truth: +11.4 ms for
+# onsets (HOP / SR = 11.6 ms), +17 ms for beats. A constant bias like this
+# makes every note feel early to hit, so it's removed before output.
+ONSET_LATENCY = 0.0115
+BEAT_LATENCY = 0.017
 MELODIA_KEY = "mtg-melodia:melodia"
 
 
@@ -902,9 +916,10 @@ def estimate_beats(y, sr, hop_length=HOP):
     The beat tracker runs on a full-band onset envelope (drums matter here)
     with a 1024-point FFT and a 256-sample hop, which places beats about
     20 ms closer to the actual hits than librosa's defaults. Implausible
-    results -- fewer than ``MIN_BEATS`` beats, or a tempo outside
-    ``TEMPO_RANGE`` (as for a recording of a few isolated notes) -- are
-    reported as unknown.
+    results are reported as unknown: fewer than ``MIN_BEATS`` beats, a tempo
+    outside ``TEMPO_RANGE``, or a grid whose beats mostly fall where nothing
+    happens (less than ``MIN_BEAT_SUPPORT`` of them near an onset), as for a
+    recording of a few isolated notes.
 
     Parameters
     ----------
@@ -935,7 +950,13 @@ def estimate_beats(y, sr, hop_length=HOP):
     beats = sorted(float(b) for b in librosa.frames_to_time(frames, sr=sr, hop_length=hop_length))
     if not (math.isfinite(tempo) and TEMPO_RANGE[0] <= tempo <= TEMPO_RANGE[1]) or len(beats) < MIN_BEATS:
         return None, []
-    return tempo, beats
+    onsets = librosa.frames_to_time(detect_onsets(env, sr, hop_length), sr=sr, hop_length=hop_length)
+    if onsets.size == 0:
+        return None, []
+    support = np.mean([np.min(np.abs(onsets - b)) <= BEAT_ONSET_TOLERANCE for b in beats])
+    if support < MIN_BEAT_SUPPORT:
+        return None, []
+    return tempo, [max(0.0, b - BEAT_LATENCY) for b in beats]
 
 
 def normalise_strengths(strengths):
@@ -1020,6 +1041,7 @@ def find_notes(y, sr):
         # Removing notes lets the pitch windows of their neighbours grow: re-measure.
         times, strengths, pitches = measure(times[distinct], strengths[distinct])
 
+    times = np.maximum(0.0, times - ONSET_LATENCY)
     return times, pitches, normalise_strengths(strengths), source
 
 
