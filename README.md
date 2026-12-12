@@ -8,6 +8,15 @@ Originally built for EECS 352: Machine Perception of Music and Audio. Version 2
 is a refactor focused on making the game run smoothly and feel good. See
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it fits together.
 
+## Demo video
+
+[![MelodyHero demo: refactor walkthrough and gameplay](docs/media/demo-poster.jpg)](docs/media/melodyhero-demo.mp4)
+
+[Watch the 3-minute demo](docs/media/melodyhero-demo.mp4) (MP4, 1080p60, 37 MB).
+It covers what was broken, how the code is now organised, the timing model, and a
+full run of the bundled track *Lantern Run*. There's a transcript in
+[docs/media/demo-transcript.md](docs/media/demo-transcript.md).
+
 ## Quick start
 
 ```bash
