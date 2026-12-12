@@ -8,7 +8,8 @@ if (!Number.isInteger(port) || port < 0 || port > 65535) {
   console.error(`Invalid PORT "${process.env.PORT}"`);
   process.exit(1);
 }
-const host = process.env.HOST || undefined; // all interfaces by default
+// Local only by default; set HOST=0.0.0.0 (or an interface address) to serve the network.
+const host = process.env.HOST || '127.0.0.1';
 
 const analyzer = createAnalyzer();
 const app = createApp({ analyzer });
@@ -17,7 +18,7 @@ sweepStaleUploads().then((n) => n && console.log(`Removed ${n} stale upload(s) f
 
 const server = app.listen(port, host, () => {
   const { port: actualPort } = server.address();
-  console.log(`MelodyHero listening on http://${host && host !== '0.0.0.0' ? host : 'localhost'}:${actualPort}`);
+  console.log(`MelodyHero listening on http://${host === '0.0.0.0' || host === '127.0.0.1' ? 'localhost' : host}:${actualPort}`);
 });
 
 server.on('error', (err) => {

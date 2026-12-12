@@ -148,7 +148,7 @@ export class UI {
       const btn = el('button', { class: 'song', type: 'button' }, [
         el('span', { class: 'play', html: '<svg viewBox="0 0 10 12"><path d="M0 0l10 6-10 6z"/></svg>' }),
         el('span', { class: 'meta' }, [el('div', { class: 'title' }, entry.title), el('div', { class: 'artist' }, entry.artist || '')]),
-        el('span', { class: 'best', html: best ? `<b>${best.grade}</b>${best.score.toLocaleString('en-US')}` : '' }),
+        el('span', { class: 'best' }, best ? [el('b', {}, String(best.grade)), Number(best.score).toLocaleString('en-US')] : []),
       ]);
       btn.addEventListener('click', () => this.h.onSample(entry));
       list.append(el('li', {}, btn));

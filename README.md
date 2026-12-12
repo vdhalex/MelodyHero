@@ -27,6 +27,10 @@ npm start            # http://localhost:3000
 That's enough to play: the bundled tracks are pre-analyzed, and uploaded songs
 are analyzed in your browser if the Python analyzer isn't installed.
 
+The server only accepts connections from this machine. To play from a phone or
+another computer on your network, run `HOST=0.0.0.0 npm start` (it has no login
+or rate limiting, so don't expose it to the internet as is).
+
 For the full Python melody-extraction pipeline (recommended for uploads):
 
 ```bash
